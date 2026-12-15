@@ -6,11 +6,10 @@ import android.os.Bundle;
 interface IAuthService {
     /**
      * 与快应用服务进行握手。
-     * 客户端传递自己的包名以供验证。
-     * @param packageName 调用方的包名。
+     * 服务端会自动校验调用方身份，无需传入包名。
      * @return 如果验证通过，返回一个包含端口号(KEY_PORT)和Token(KEY_TOKEN)的 Bundle；否则返回 null。
      */
-    Bundle performHandshake(String packageName);
+    Bundle performHandshake();
 
     /**
      * 通过 Binder 启动一个虚拟应用。

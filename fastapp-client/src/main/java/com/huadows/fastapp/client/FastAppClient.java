@@ -80,6 +80,8 @@ public class FastAppClient {
     private volatile boolean isConnected = false;
     private volatile boolean isConnecting = false;
     private volatile boolean isAppInstalled = true; // 假设应用默认是安装的，只有在尝试启动或绑定失败时才更新
+    // bind 回调只处理一次；重置会话时放回 false，让下一次 bind 能重新握手
+    private final AtomicBoolean mServiceConnectionHandled = new AtomicBoolean(false);
 
     private static final int MAX_CONNECT_ATTEMPTS = 5; // 最大连接重试次数
     private static final long CONNECT_RETRY_DELAY_MS = 2000; // 连接重试间隔
@@ -145,18 +147,24 @@ public class FastAppClient {
     private OkHttpClient createHttpClient() {
         Interceptor authInterceptor = chain -> {
             Request originalRequest = chain.request();
-            Request.Builder newRequest = originalRequest.newBuilder();
-
-            if (!TextUtils.isEmpty(mToken)) {
-                newRequest.addHeader("Authorization", "Bearer " + mToken);
-            }
-
-            Response response = chain.proceed(newRequest.build());
+            Response response = chain.proceed(withAuthHeader(originalRequest));
 
             if (response.code() == 401) {
-                Log.w(TAG, "Received 401 Unauthorized. Token might be invalid. Clearing token and attempting to reset connection state.");
-                mToken = null;
-                isConnected = false;
+                // Token 失效（服务进程重启、空闲超时或已吊销）：
+                // 先就地重新握手换新 Token，能重试就重试一次，否则彻底重置会话等下次调用重建。
+                Log.w(TAG, "Received 401 Unauthorized. Token expired or revoked, attempting to re-handshake.");
+
+                if (tryRehandshakeQuickly()) {
+                    RequestBody body = originalRequest.body();
+                    // 流式上传的 body 只能消费一次，不能重放
+                    if (body == null || !body.isOneShot()) {
+                        response.close();
+                        return chain.proceed(withAuthHeader(originalRequest));
+                    }
+                    Log.w(TAG, "Request body is one-shot, not retrying; the next call will use the new token.");
+                } else {
+                    resetSessionForRehandshake();
+                }
             }
             return response;
         };
@@ -168,18 +176,79 @@ public class FastAppClient {
                 .build();
     }
 
+    /** 给请求挂上当前的 Bearer Token（没有 Token 就原样发出）。 */
+    private Request withAuthHeader(Request request) {
+        Request.Builder builder = request.newBuilder();
+        String token = mToken;
+        if (!TextUtils.isEmpty(token)) {
+            builder.header("Authorization", "Bearer " + token);
+        }
+        return builder.build();
+    }
+
+    /**
+     * 尽量在当前线程直接向服务端重新握手，换取新的 Token。
+     * 适用于 AIDL 连接仍然存活、只是 Token 失效的场景。
+     *
+     * @return true 表示已拿到新 Token 并更新了本地连接状态。
+     */
+    private boolean tryRehandshakeQuickly() {
+        IAuthService service = mAuthService;
+        if (service == null) {
+            return false;
+        }
+        try {
+            Bundle result = service.performHandshake();
+            if (result == null) {
+                return false;
+            }
+            int port = result.getInt(KEY_PORT, 0);
+            String token = result.getString(KEY_TOKEN);
+            if (port <= 0 || TextUtils.isEmpty(token)) {
+                return false;
+            }
+            mServerPort = port;
+            mToken = token;
+            isConnected = true;
+            isConnecting = false;
+            Log.i(TAG, "Re-handshake succeeded. Port: " + port);
+            return true;
+        } catch (Exception e) {
+            Log.w(TAG, "Re-handshake failed: " + e.getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * 无法就地重新握手时（例如服务进程被重启、AIDL 连接已失效），
+     * 彻底重置会话并解绑，让下一次调用重新走完整的 bind + 握手流程。
+     */
+    private void resetSessionForRehandshake() {
+        mToken = null;
+        mServerPort = 0;
+        mAuthService = null;
+        isConnected = false;
+        isConnecting = false;
+        mServiceConnectionHandled.set(false);
+        try {
+            mContext.unbindService(mServiceConnection);
+        } catch (IllegalArgumentException e) {
+            Log.w(TAG, "Service was not bound while resetting session.", e);
+        }
+    }
+
     private final ServiceConnection mServiceConnection = new ServiceConnection() {
-        private final AtomicBoolean handledServiceConnection = new AtomicBoolean(false);
 
         @Override
         public void onServiceConnected(ComponentName name, IBinder service) {
-            if (handledServiceConnection.getAndSet(true)) {
+            if (mServiceConnectionHandled.getAndSet(true)) {
                 return;
             }
             mAuthService = IAuthService.Stub.asInterface(service);
             mExecutor.execute(() -> {
                 try {
-                    Bundle result = mAuthService.performHandshake(mContext.getPackageName());
+                    // 服务端会自己按调用 UID 反查包名，无需客户端自报
+                    Bundle result = mAuthService.performHandshake();
                     if (result != null) {
                         mServerPort = result.getInt(KEY_PORT, 0);
                         mToken = result.getString(KEY_TOKEN);
@@ -216,7 +285,7 @@ public class FastAppClient {
             isConnected = false;
             isConnecting = false;
             mServerPort = 0;
-            handledServiceConnection.set(false);
+            mServiceConnectionHandled.set(false);
             notifyConnectionCallbacksFailure(new Exception("Service disconnected unexpectedly."));
         }
 
@@ -228,7 +297,7 @@ public class FastAppClient {
             isConnected = false;
             isConnecting = false;
             mServerPort = 0;
-            handledServiceConnection.set(false);
+            mServiceConnectionHandled.set(false);
             notifyConnectionCallbacksFailure(new Exception("Service binding died unexpectedly (server process was killed?)."));
         }
     };
@@ -870,6 +939,12 @@ public class FastAppClient {
             @Override
             public MediaType contentType() {
                 return MediaType.parse("application/vnd.android.package-archive");
+            }
+
+            @Override
+            public boolean isOneShot() {
+                // 底层是 InputStream，只能消费一次，401 后不能重放
+                return true;
             }
 
             @Override

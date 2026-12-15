@@ -85,25 +85,32 @@ public class AuthServiceImpl extends IAuthService.Stub implements ISystemService
     @Override
     public void systemReady() {
         Log.d(TAG, "AuthService is ready.");
+        // 1.0.1 起 Token 只存在于内存，这里清掉更早版本可能残留的持久化 Token，
+        // 之后也不会再读取它们（TokenManager 完全不碰磁盘）。
+        LegacyTokenPurger.purge(mContext);
         //.clear();
         //.log(TAG, "AuthService is ready.");
     }
 
+    /**
+     * 握手：不再接受客户端自报的包名，改成服务端直接按调用方 UID 反查真实包名。
+     */
     @Override
-    public Bundle performHandshake(String clientPackageName) {
+    public Bundle performHandshake() {
         try {
-            //.log(TAG, "--- New Handshake Request from: " + clientPackageName + " ---");
-
-            // 1. 立即检查调用者是否在内置白名单中
+            // 1. 由服务端自己解析调用方身份（不信任客户端传入的任何信息）
             final int callingUid = Binder.getCallingUid();
             String[] packagesForUid = mContext.getPackageManager().getPackagesForUid(callingUid);
+            if (packagesForUid == null || packagesForUid.length == 0) {
+                //.log(TAG, "Handshake FAILED: UID " + callingUid + " has no associated packages.");
+                return null;
+            }
+
             boolean isBuiltIn = false;
-            if (packagesForUid != null) {
-                for (String pkg : packagesForUid) {
-                    if (BUILT_IN_WHITELIST.contains(pkg)) {
-                        isBuiltIn = true;
-                        break;
-                    }
+            for (String pkg : packagesForUid) {
+                if (BUILT_IN_WHITELIST.contains(pkg)) {
+                    isBuiltIn = true;
+                    break;
                 }
             }
 
@@ -130,32 +137,41 @@ public class AuthServiceImpl extends IAuthService.Stub implements ISystemService
                 //.log(TAG, "No cache, but no network or is a built-in app. Skipping network update.");
             }
 
-            // 3. 执行调用者合法性检查（使用当前最新的白名单）
-            if (!isCallerLegitimate(clientPackageName)) {
-                //.log(TAG, "Handshake FAILED: Caller validation failed for " + clientPackageName);
+            // 3. 校验调用者并得到它真实且已授权的包名
+            String callerPackageName = resolveCallerPackage(callingUid);
+            if (callerPackageName == null) {
+                //.log(TAG, "Handshake FAILED: Caller validation failed for UID " + callingUid);
                 return null;
             }
 
-            // 4. 启动Web服务器并生成Token（与之前逻辑相同）
+            // 4. 按需启动Web服务器（只监听 127.0.0.1）
             synchronized (sPortLock) {
                 if (sWebServerPort == 0) {
-                    sWebServerPort = findAvailablePort();
-                    if (sWebServerPort == -1) {
+                    int port = findAvailablePort();
+                    if (port == -1) {
                         //.log(TAG, "Handshake FAILED: Could not find an available port.");
                         return null;
                     }
-                    WebServerManager.get().start(mContext, sWebServerPort);
-                    //.log(TAG, "Waiting for WebServer to start on port: " + sWebServerPort);
+                    WebServerManager.get().start(mContext, port);
+                    //.log(TAG, "Waiting for WebServer to start on port: " + port);
                     WebServerManager.get().awaitStart();
+                    if (!WebServerManager.get().isRunning()) {
+                        // 端口占用/回环地址解析失败等，不能把不可用的端口发给客户端
+                        //.log(TAG, "Handshake FAILED: WebServer did not start on port " + port);
+                        WebServerManager.get().stop();
+                        return null;
+                    }
+                    sWebServerPort = port;
                     //.log(TAG, "WebServer started and ready.");
                 }
             }
 
-            String token = TokenManager.get().generateToken(clientPackageName);
+            // 5. 生成 Token（仅内存、带空闲超时，见 TokenManager）
+            String token = TokenManager.get().generateToken(callerPackageName);
             Bundle result = new Bundle();
             result.putInt(KEY_PORT, sWebServerPort);
             result.putString(KEY_TOKEN, token);
-            //.log(TAG, "Handshake SUCCESS for " + clientPackageName + ". Returning port " + sWebServerPort + " and token.");
+            //.log(TAG, "Handshake SUCCESS for " + callerPackageName + ". Returning port " + sWebServerPort + " and token.");
             return result;
 
         } catch (Throwable t) {
@@ -171,7 +187,7 @@ public class AuthServiceImpl extends IAuthService.Stub implements ISystemService
     @Override
     public boolean launchApp(String packageName, int userId) {
         //.log(TAG, "--- New Launch App Request ---");
-        if (!isCallerLegitimate(null)) {
+        if (resolveCallerPackage(Binder.getCallingUid()) == null) {
             //.log(TAG, "Launch App FAILED: Caller validation failed for calling UID " + Binder.getCallingUid());
             return false;
         }
@@ -179,32 +195,39 @@ public class AuthServiceImpl extends IAuthService.Stub implements ISystemService
         return BlackBoxCore.get().launchApk(packageName, userId);
     }
 
-    private boolean isCallerLegitimate(String claimedPackageName) {
-        final int callingUid = Binder.getCallingUid();
-        //.log(TAG, "Validating caller. UID: " + callingUid + ", Claimed Package: " + claimedPackageName);
+    /**
+     * 根据调用方 UID 解析出真实且已授权的包名。
+     *
+     * 包名只能来自 PackageManager 对 UID 的反查，不接受调用方自报；
+     * 同一个 UID 下可能有多个包名（sharedUserId），命中白名单的那个才算数。
+     *
+     * @param callingUid Binder 调用方 UID。
+     * @return 命中的包名；未授权或无法解析时返回 null。
+     */
+    private String resolveCallerPackage(int callingUid) {
         if (mContext == null) {
             //.log(TAG, "Validation FAILED: mContext is null!");
-            return false;
+            return null;
         }
         PackageManager pm = mContext.getPackageManager();
         String[] packages = pm.getPackagesForUid(callingUid);
 
         if (packages == null || packages.length == 0) {
             //.log(TAG, "Validation FAILED: UID " + callingUid + " has no associated packages.");
-            return false;
+            return null;
         }
         //.log(TAG, "UID " + callingUid + " maps to packages: " + Arrays.toString(packages));
 
+        final Set<String> dynamicWhitelist = mDynamicWhitelist;
         for (String pkg : packages) {
-            boolean packageMatch = (claimedPackageName == null) || pkg.equals(claimedPackageName);
-            boolean whitelistMatch = BUILT_IN_WHITELIST.contains(pkg) || mDynamicWhitelist.contains(pkg);
-            if (packageMatch && whitelistMatch) {
+            if (BUILT_IN_WHITELIST.contains(pkg)
+                    || (dynamicWhitelist != null && dynamicWhitelist.contains(pkg))) {
                 //.log(TAG, "Validation PASSED for package: " + pkg);
-                return true;
+                return pkg;
             }
         }
-        //.log(TAG, "Validation FAILED: No valid and whitelisted package found for UID " + callingUid);
-        return false;
+        //.log(TAG, "Validation FAILED: No whitelisted package found for UID " + callingUid);
+        return null;
     }
 
     private int findAvailablePort() {

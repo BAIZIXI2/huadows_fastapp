@@ -9,6 +9,7 @@ import android.net.Uri;
 import android.util.Log;
 
 import com.huadows.fastapp.server.AuthServiceImpl;
+import com.huadows.fastapp.server.LegacyTokenPurger;
 // WebServerManager 仍然需要导入，但不再直接调用 start
 import com.huadows.fastapp.server.WebServerManager;
 import com.huadows.fastapp.util.GlobalCrashHandler;
@@ -63,6 +64,10 @@ public class App extends Application {
         super.onCreate();
         GlobalCrashHandler.getInstance().init(this);
         BlackBoxCore.get().doCreate();
+
+        // 1.0.1：访问 Token 只存在于内存（见 TokenManager），
+        // 这里把旧版本可能残留在磁盘上的 Token 清掉，之后也不再读取它们。
+        LegacyTokenPurger.purge(this);
 
         if (BlackBoxCore.get().isServerProcess()) {
             Log.d(TAG, "Server process (:blackbox) is initializing...");

@@ -22,6 +22,11 @@ public class IconCacheManager {
     // vvvvvvvvvvvv 关键修复 vvvvvvvvvvvv
     /**
      * 生成图标的访问URL
+     *
+     * 注意：/icon 与 /app/** 一样受网关 Token 保护，访问该 URL 时必须带上
+     * 握手拿到的 Authorization: Bearer &lt;token&gt; 请求头（URL 里的 token 只用于定位缓存图标）。
+     * FastAppClient.getAppIcon() 已经通过带鉴权的 OkHttpClient 自动处理。
+     *
      * @param baseUrl 服务器的基础URL (例如 http://localhost:12345)
      * @param packageName 应用包名
      * @param userId 用户ID
