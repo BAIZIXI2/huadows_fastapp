@@ -6,10 +6,26 @@ on:
   pull_request:
     branches: [ master ]
   workflow_dispatch:
+    inputs:
+      build_type:
+        description: '构建类型：debug 可直接安装 / release 为未签名产物'
+        type: choice
+        default: debug
+        options:
+          - debug
+          - release
+      flavors:
+        description: '要构建的口味（ABI）'
+        type: choice
+        default: both
+        options:
+          - both
+          - FastApp32
+          - FastApp64
 
 jobs:
   build:
-    name: Build debug APK
+    name: Build APK (${{ github.event.inputs.build_type || 'debug' }})
     runs-on: ubuntu-latest
 
     steps:
@@ -33,15 +49,51 @@ jobs:
           # NDK/CMake 版本与 Bcore/build.gradle 里的 ndkVersion 保持一致
           packages: 'platforms;android-30 platforms;android-33 platforms;android-34 build-tools;30.0.3 build-tools;34.0.0 cmake;3.22.1 ndk;25.1.8937393'
 
-      - name: Build debug APK (32bit + 64bit)
-        run: ./gradlew :app:assembleFastApp32Debug :app:assembleFastApp64Debug --stacktrace
+      - name: Resolve build tasks
+        id: task
+        run: |
+          TYPE="${{ github.event.inputs.build_type || 'debug' }}"
+          FLAVORS="${{ github.event.inputs.flavors || 'both' }}"
+
+          case "$FLAVORS" in
+            both)      LIST="FastApp32 FastApp64" ;;
+            FastApp32) LIST="FastApp32" ;;
+            FastApp64) LIST="FastApp64" ;;
+            *)         LIST="FastApp32 FastApp64" ;;
+          esac
+
+          case "$TYPE" in
+            release) SUFFIX="Release"; VARIANT="release";  LABEL="release-unsigned" ;;
+            *)       SUFFIX="Debug";   VARIANT="debug";    LABEL="debug" ;;
+          esac
+
+          TASKS=""
+          PATHS=""
+          for f in $LIST; do
+            TASKS="$TASKS :app:assemble${f}${SUFFIX}"
+            PATHS="${PATHS}app/build/outputs/apk/${f}/${VARIANT}/*.apk"$'\n'
+          done
+
+          echo "tasks=$TASKS" >> "$GITHUB_OUTPUT"
+          echo "variant=$VARIANT" >> "$GITHUB_OUTPUT"
+          echo "label=$LABEL" >> "$GITHUB_OUTPUT"
+          {
+            echo "paths<<EOF"
+            printf '%s' "$PATHS"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "构建任务:$TASKS"
+          echo "产物目录:"
+          printf '%s' "$PATHS"
+
+      - name: Build APK
+        run: ./gradlew ${{ steps.task.outputs.tasks }} --stacktrace
 
       - name: Upload APK
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: fastapp-debug-apk
-          path: |
-            app/build/outputs/apk/FastApp32/debug/*.apk
-            app/build/outputs/apk/FastApp64/debug/*.apk
+          name: fastapp-${{ steps.task.outputs.label }}-apk
+          path: ${{ steps.task.outputs.paths }}
           if-no-files-found: warn
