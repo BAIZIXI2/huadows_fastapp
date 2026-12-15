@@ -6,6 +6,8 @@ apply plugin: 'com.android.library'
 android {
 //    compileSdkVersion 28
     compileSdk = 34
+    // 固定 NDK 版本，避免不同机器/CI 上用到 AGP 默认 NDK 而本地没装
+    ndkVersion "25.1.8937393"
 
     defaultConfig {
         minSdk 26

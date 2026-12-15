@@ -1,0 +1,47 @@
+name: Android Build
+
+on:
+  push:
+    branches: [ master ]
+  pull_request:
+    branches: [ master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build debug APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          # 30: Bcore/black-fake、black-hook、android-mirror
+          # 33: fastapp-client   34: app、Bcore
+          # NDK/CMake 版本与 Bcore/build.gradle 里的 ndkVersion 保持一致
+          packages: 'platforms;android-30 platforms;android-33 platforms;android-34 build-tools;30.0.3 build-tools;34.0.0 cmake;3.22.1 ndk;25.1.8937393'
+
+      - name: Build debug APK (32bit + 64bit)
+        run: ./gradlew :app:assembleFastApp32Debug :app:assembleFastApp64Debug --stacktrace
+
+      - name: Upload APK
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fastapp-debug-apk
+          path: |
+            app/build/outputs/apk/FastApp32/debug/*.apk
+            app/build/outputs/apk/FastApp64/debug/*.apk
+          if-no-files-found: warn
